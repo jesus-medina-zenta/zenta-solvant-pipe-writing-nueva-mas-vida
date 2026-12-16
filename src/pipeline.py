@@ -1,26 +1,24 @@
 """
-Lógica principal del pipeline ETL.
+LÃ³gica principal del pipeline ETL.
 """
 import asyncio
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
-from pathlib import Path
 
-#models
-from src.models.firestore_records import FirestoreCallRecord, CallOutcome, Document600, Document200
+# models
+from src.utils.fechas import fecha_reporte
+from src.models.firestore_records import FirestoreCallRecord, Document600, Document200
 
-#Services
+# Services
 from src.services.firestore_service import FirestoreService
 from src.services.sftp_service import SFTPService
 from src.services.file_service import FileService
 
 from .config import (
-    get_sftp_config, 
-    get_firestore_config, 
+    get_sftp_config,
+    get_firestore_config,
     get_file_export_config,
-    init_config
 )
-from .models.data_models import DataRecord
 from .utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -30,252 +28,339 @@ class Pipeline:
     """
     Pipeline principal para procesamiento ETL.
     """
-    
+
     def __init__(self):
-        #Configs
+        # Configs
         self.sftp_config = get_sftp_config()
         self.firestore_config = get_firestore_config()
-        #Services
+
+        # Services
         self.sftp_service = SFTPService(self.sftp_config)
         self.firestore_service = FirestoreService()
         self.file_service = FileService("./temp")
         self.export_config = get_file_export_config()
+
+        self.agent_names_by_id = self._parse_agent_names(self.firestore_config.agent_ids)
         self.start_time: Optional[datetime] = None
         self.end_time: Optional[datetime] = None
-        
+
+    @staticmethod
+    def _parse_agent_names(agent_ids: str) -> Dict[str, str]:
+        agent_names_by_id = {}
+
+        for item in agent_ids.split(","):
+            item = item.strip()
+
+            if not item or "=" not in item:
+                continue
+
+            agent_id, agent_name = item.split("=", 1)
+            agent_id = agent_id.strip()
+            agent_name = agent_name.strip()
+
+            if agent_id and agent_name:
+                agent_names_by_id[agent_id] = agent_name
+
+        return agent_names_by_id
+
     async def run(self) -> bool:
         """
         Ejecuta el pipeline completo.
-        
+
         Returns:
-            bool: True si el pipeline fue exitoso, False en caso contrario
+            bool: True si el pipeline fue exitoso, False en caso contrario.
         """
         self.start_time = datetime.now(timezone.utc)
-        logger.info("Iniciando ejecución del pipeline")
-        
+        logger.info("Iniciando ejecuciÃ³n del pipeline")
+
         try:
-            # Paso 1: Extract
-            logger.info("Iniciando extracción de Firestore")
+            logger.info("Iniciando extracciÃ³n de Firestore")
             firestore_data = await self.extract_from_firestore()
-            logger.debug(f"Datos extraídos: {len(firestore_data) if firestore_data else 0} registros")
+
+            logger.debug(
+                f"Datos extraÃ­dos: {len(firestore_data) if firestore_data else 0} registros"
+            )
+
+            if firestore_data is None:
+                logger.error("Extraccion de Firestore fallida")
+                return False
+
             if not firestore_data:
                 logger.warning("No se encontraron datos en Firestore")
                 return True
-            
-            # Paso 2: Transform
+
             logger.info("Procesando y clasificando documentos...")
-            doc_600_list, doc_200_list, errors = self.process_and_classify_documents(firestore_data)
+            doc_600_list, doc_200_list, errors = self.process_and_classify_documents(
+                firestore_data
+            )
 
             success = True
+
             if doc_600_list:
-                logger.info(f"Generando Excel PP con {len(doc_600_list)} registros...")
-                success_pp = await self.generate_excel_pp(doc_600_list)
-                success = success and success_pp
+                logger.info(f"Generando archivo 600 con {len(doc_600_list)} registros...")
+                success_600 = await self.generate_file_600(doc_600_list)
+                success = success and success_600
 
             if doc_200_list:
-                logger.info(f"Generando Excel de todos los resultados con {len(doc_200_list)} registros...")
-                success_todos = await self.generate_excel_todos(doc_200_list)
-                success = success and success_todos
-            
+                logger.info(f"Generando archivo 200 con {len(doc_200_list)} registros...")
+                success_200 = await self.generate_file_200(doc_200_list)
+                success = success and success_200
+
             if success:
                 logger.info("Pipeline completado exitosamente")
             else:
                 logger.error("Pipeline completado con errores")
-            
+
             return success
-                
+
         except Exception as e:
             logger.exception(f"Error en el pipeline: {e}")
             return False
+
         finally:
             self.end_time = datetime.now(timezone.utc)
             duration = (self.end_time - self.start_time).total_seconds()
-            logger.info(f"Pipeline finalizado. Duración: {duration:.2f} segundos")
-    
-    async def extract_from_firestore(self) -> List[Dict[str, Any]]:
+            logger.info(f"Pipeline finalizado. DuraciÃ³n: {duration:.2f} segundos")
+
+    async def extract_from_firestore(self) -> Optional[List[Dict[str, Any]]]:
         """
         Extrae registros de llamadas desde Firestore.
-        SIEMPRE aplica filtros por:
-        - Fecha del día actual
-        - Agente específico configurado
         """
         try:
-            # Validar que tenemos el agent_id
-            if not self.firestore_config.agent_id:
-                raise ValueError("FIRESTORE_AGENT_ID debe estar configurado")
-            
-            # Conectar al servicio
+            if not self.firestore_config.agent_ids.strip():
+                raise ValueError("FIRESTORE_AGENT_IDS debe estar configurado")
+
             if not self.firestore_service.connect():
                 logger.error("No se pudo conectar a Firestore")
-                return []
-            
-            # Extraer con filtros automáticos (día actual + agente)
+                return None
+
             documents = await asyncio.to_thread(
-                self.firestore_service.extract, 
-                get_firestore_config().collection
+                self.firestore_service.extract,
+                get_firestore_config().collection,
             )
-            
-            logger.info(f"Extracción completada: {len(documents)} registros del día actual para agente {self.firestore_config.agent_id}")
-            
+
+            logger.info(
+                f"ExtracciÃ³n completada: {len(documents)} registros del dÃ­a actual "
+                f"para agentes {self.firestore_config.agent_ids}"
+            )
+
             return documents
-            
+
         except Exception as e:
-            logger.error(f"Error en extracción de Firestore: {e}")
-            return []
-    
-    def process_and_classify_documents(self, raw_records: List[Dict[str, Any]]) -> tuple[List[Document600], List[Document200], int]:
+            logger.error(f"Error en extracciÃ³n de Firestore: {e}")
+            return None
+
+    def process_and_classify_documents(
+        self,
+        raw_records: List[Dict[str, Any]],
+    ) -> tuple[List[Document600], List[Document200], int]:
         """
         Procesa registros y los clasifica para archivos 600 y 200.
-        PP ahora genera AMBOS archivos (600 Y 200).
+        PP genera ambos archivos: 600 y 200.
         """
         doc_600_list = []
         doc_200_list = []
         errors = 0
-        
+
         for record in raw_records:
             try:
                 call_record = FirestoreCallRecord(**record)
-                rut = call_record.get_rut()
-                
-                if not rut:
-                    logger.warning(f"Registro sin RUT válido: {call_record.conversation_id}")
-                    errors += 1
-                    continue
-                
-                # Obtener outcome final
+                rut = call_record.get_rut() or "00000000"
+
+                if rut == "00000000":
+                    logger.warning(
+                        f"Registro sin RUT valido, se usa fallback 00000000: "
+                        f"{call_record.conversation_id}"
+                    )
+
                 final_outcome = call_record.get_final_call_outcome()
-                
+
                 if not final_outcome:
-                    logger.warning(f"Registro sin outcome: {call_record.conversation_id}")
+                    logger.warning(
+                        f"Registro sin outcome: {call_record.conversation_id}"
+                    )
                     errors += 1
                     continue
-                
-                # PP genera AMBOS archivos
+
+                agent_name = call_record.get_agent_name(self.agent_names_by_id)
+
                 if final_outcome == "PP":
-                    # 1. Crear documento 600 (Promesa de Pago)
                     due_date = call_record.get_due_date()
                     amount_due = call_record.get_amount_due()
-                    
-                    if due_date and amount_due:
-                        doc_600 = Document600(
-                            rut=rut,
-                            agent_id=call_record.get_agent_name(),
-                            processed_at=call_record.get_processed_datetime(),
-                            due_date=due_date,
-                            amount_due=amount_due
+
+                    if not due_date or amount_due is None:
+                        logger.warning(
+                            f"Promesa de pago sin datos completos, se genera 600 "
+                            f"con fallback de fecha/monto: "
+                            f"{call_record.conversation_id}"
                         )
-                        doc_600_list.append(doc_600)
-                        logger.debug(f"Documento 600 creado para: {call_record.conversation_id}")
-                    else:
-                        logger.warning(f"Promesa de pago sin datos completos: {call_record.conversation_id}")
-                        errors += 1
-                
-                # TODOS los outcomes (incluyendo PP) generan documento 200
+
+                    doc_600 = Document600(
+                        rut=rut,
+                        agent_id=agent_name,
+                        processed_at=call_record.get_processed_datetime(),
+                        due_date=due_date or "",
+                        amount_due=amount_due if amount_due is not None else 0,
+                    )
+                    doc_600_list.append(doc_600)
+                    logger.debug(
+                        f"Documento 600 creado para: {call_record.conversation_id}"
+                    )
+
                 doc_200 = Document200(
                     rut=rut,
                     processed_at=call_record.get_processed_datetime(),
                     codigo_resultado=final_outcome,
-                    agent_name=call_record.get_agent_name(),
+                    agent_name=agent_name,
                     phone_number=call_record.get_phone_number(),
                     call_duration=call_record.call_duration_secs,
-                    agendar_llamada=call_record.get_agendar_llamada()
                 )
                 doc_200_list.append(doc_200)
-                logger.debug(f"Documento 200 ({final_outcome}) creado para: {call_record.conversation_id}")
-                    
+
+                logger.debug(
+                    f"Documento 200 ({final_outcome}) creado para: "
+                    f"{call_record.conversation_id}"
+                )
+
             except Exception as e:
-                logger.error(f"Error procesando registro {record.get('conversation_id', 'unknown')}: {e}")
+                logger.error(
+                    f"Error procesando registro "
+                    f"{record.get('conversation_id', 'unknown')}: {e}"
+                )
                 errors += 1
-        
-        logger.info(f"Procesamiento completado: {len(doc_600_list)} archivo 600, {len(doc_200_list)} archivo 200, {errors} errores")
+
+        logger.info(
+            f"Procesamiento completado: {len(doc_600_list)} archivo 600, "
+            f"{len(doc_200_list)} archivo 200, {errors} errores"
+        )
+
         return doc_600_list, doc_200_list, errors
-    
-    async def generate_excel_pp(self, documents: List[Document600]) -> bool:
-        """
-        Genera el Excel de Promesas de Pago (PP) y lo sube a SFTP en una
-        subcarpeta con la fecha del día (igual que los audios).
-        """
-        return await self._generate_and_upload_excel(
-            rows=[doc.to_row() for doc in documents],
-            filename_suffix="PP",
-        )
 
-    async def generate_excel_todos(self, documents: List[Document200]) -> bool:
+    async def generate_file_600(self, documents: List[Document600]) -> bool:
         """
-        Genera el Excel con todos los resultados de gestión y lo sube a SFTP
-        en una subcarpeta con la fecha del día (igual que los audios).
-        """
-        return await self._generate_and_upload_excel(
-            rows=[doc.to_row() for doc in documents],
-            filename_suffix="TODOS",
-        )
-
-    async def _generate_and_upload_excel(self, rows: List[Dict[str, Any]], filename_suffix: str) -> bool:
-        """
-        Genera un Excel a partir de filas ya construidas y lo sube al SFTP
-        dentro de una subcarpeta con la fecha del día (ddmmyyyy).
+        Genera archivo 600 con estructura de posiciones fijas.
         """
         try:
             await self.file_service.connect()
-            timestamp = datetime.now().strftime("%Y%m%d")
-            filename = f"{timestamp}_{filename_suffix}.xlsx"
 
-            success_write = await self.file_service.load(rows, filename, file_type="xlsx")
-            if not success_write:
-                logger.error(f"Error generando Excel: {filename}")
-                return False
+            timestamp = fecha_reporte(self.firestore_service.target_date, self.firestore_service.target_timezone).strftime("%Y%m%d")
+            filename = f"{timestamp}_600ZENTA.txt"
 
-            logger.info(f"Excel generado: {filename} con {len(rows)} filas")
+            content_lines = [doc.build_line() for doc in documents]
+            self._validate_fixed_width_lines(content_lines, 87, "600")
 
-            # Subir al SFTP en una subcarpeta con la fecha del día (ddmmyyyy)
             temp_path = self.file_service.base_path / filename
-            date_folder = datetime.now().strftime("%d%m%Y")
-            remote_path = f"{self.export_config.sftp_txt_path}/{date_folder}/{filename}"
+            self._write_crlf_file(temp_path, content_lines)
+
+            logger.info(
+                f"Archivo 600 generado: {filename} con {len(content_lines)} lÃ­neas"
+            )
+
+            remote_path = f"{self.export_config.sftp_txt_path}/{filename}"
             success = await self._upload_to_sftp(str(temp_path), remote_path)
 
-            # Limpiar archivo temporal
             if temp_path.exists():
                 temp_path.unlink()
 
             return success
 
         except Exception as e:
-            logger.error(f"Error generando Excel {filename_suffix}: {e}")
+            logger.error(f"Error generando archivo 600: {e}")
             return False
+
+    async def generate_file_200(self, documents: List[Document200]) -> bool:
+        """
+        Genera archivo 200 con estructura de posiciones fijas.
+        Cada lÃ­nea debe tener 175 caracteres y terminar con CRLF.
+        """
+        try:
+            await self.file_service.connect()
+
+            timestamp = fecha_reporte(self.firestore_service.target_date, self.firestore_service.target_timezone).strftime("%Y%m%d")
+            filename = f"{timestamp}_200ZENTA.txt"
+
+            content_lines = [doc.build_line() for doc in documents]
+            self._validate_fixed_width_lines(content_lines, 175, "200")
+
+            temp_path = self.file_service.base_path / filename
+            self._write_crlf_file(temp_path, content_lines)
+
+            logger.info(
+                f"Archivo 200 generado: {filename} con {len(content_lines)} lÃ­neas"
+            )
+
+            remote_path = f"{self.export_config.sftp_txt_path}/{filename}"
+            success = await self._upload_to_sftp(str(temp_path), remote_path)
+
+            if temp_path.exists():
+                temp_path.unlink()
+
+            return success
+
+        except Exception as e:
+            logger.error(f"Error generando archivo 200: {e}")
+            return False
+
+    @staticmethod
+    def _validate_fixed_width_lines(
+        content_lines: List[str],
+        expected_length: int,
+        file_type: str,
+    ) -> None:
+        bad_lines = [
+            (index + 1, len(line))
+            for index, line in enumerate(content_lines)
+            if len(line) != expected_length
+        ]
+
+        if bad_lines:
+            raise ValueError(
+                f"Archivo {file_type} con lÃ­neas de largo incorrecto. "
+                f"Esperado: {expected_length}. Errores: {bad_lines[:10]}"
+            )
+
+    @staticmethod
+    def _write_crlf_file(temp_path, content_lines: List[str]) -> None:
+        with open(temp_path, "w", encoding="utf-8", newline="") as f:
+            f.write("\r\n".join(content_lines) + "\r\n")
 
     async def _upload_to_sftp(self, local_path: str, remote_path: str) -> bool:
         """
         Sube un archivo al SFTP.
         """
         try:
-            # Ejecutar las operaciones SFTP síncronas en un thread separado
-            success = await asyncio.to_thread(self._sync_upload_to_sftp, local_path, remote_path)
-            
+            success = await asyncio.to_thread(
+                self._sync_upload_to_sftp,
+                local_path,
+                remote_path,
+            )
+
             if success:
                 logger.info(f"Archivo subido exitosamente: {remote_path}")
             else:
                 logger.error(f"Error subiendo archivo: {remote_path}")
-            
+
             return success
-            
+
         except Exception as e:
             logger.error(f"Error en _upload_to_sftp: {e}")
             return False
-    
+
     def _sync_upload_to_sftp(self, local_path: str, remote_path: str) -> bool:
         """
-        Operación síncrona de subida a SFTP.
+        OperaciÃ³n sÃ­ncrona de subida a SFTP.
         """
         try:
             if not self.sftp_service.connect():
                 logger.error("No se pudo conectar al servidor SFTP")
                 return False
-            
-            success = self.sftp_service.upload_file(local_path, remote_path)
-            return success
-            
+
+            return self.sftp_service.upload_file(local_path, remote_path)
+
         except Exception as e:
             logger.error(f"Error en _sync_upload_to_sftp: {e}")
             return False
+
         finally:
             self.sftp_service.disconnect()
+

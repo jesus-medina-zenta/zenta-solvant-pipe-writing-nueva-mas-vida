@@ -43,7 +43,9 @@ class FirestoreConfig(BaseSettings):
     project_id: str
     collection: str
     database: str = "" 
-    agent_id: str = Field(default="default_agent", description="ID del agente asociado a los registros")
+    agent_ids: str = Field(default="default_agent", description="IDs CSV de agentes asociados a los registros")
+    target_date: Optional[str] = Field(default=None, description="Fecha a procesar en formato YYYY-MM-DD")
+    target_timezone: str = Field(default="America/Santiago", description="Zona horaria para interpretar target_date")
 
     model_config = {
         "env_prefix": "FIRESTORE_",
